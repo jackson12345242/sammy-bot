@@ -1,3 +1,4 @@
+
 """
 Crypto Balance Tracker - Discord Bot
 -------------------------------------
@@ -209,13 +210,41 @@ async def poll_balances():
         for address, info in zip(LTC_ADDRESSES, ltc_results):
             if info is None:
                 continue
-            new_balance = info["balance"]
+            new_confirmed = info["balance"]
             key = f"ltc:{address}"
-            old_balance = balances.get(key)
-            if old_balance is not None and abs(new_balance - old_balance) > 1e-8:
-                await notify(session, owner, address, old_balance, new_balance, "LTC")
-            if old_balance != new_balance:
-                balances[key] = new_balance
+ 
+            # LTC entries are stored as {"confirmed": float, "pending": {txid: value}}.
+            # Older balances.json files stored a plain float for LTC - upgrade in place.
+            stored = balances.get(key)
+            if isinstance(stored, dict):
+                old_confirmed = stored.get("confirmed")
+                old_pending = stored.get("pending", {})
+            else:
+                old_confirmed = stored
+                old_pending = {}
+ 
+            current_pending = {}
+            for tx in info.get("unconfirmed_txrefs", []):
+                txid = tx.get("tx_hash")
+                if not txid:
+                    continue
+                is_incoming = tx.get("tx_output_n", -1) != -1
+                current_pending[txid] = {
+                    "value": tx.get("value", 0) / 1e8,
+                    "incoming": is_incoming,
+                }
+ 
+            # New pending tx we haven't alerted on yet -> "seen in mempool" notice
+            for txid, tx in current_pending.items():
+                if txid not in old_pending:
+                    await notify_ltc_pending(session, owner, address, tx["value"], tx["incoming"])
+ 
+            # Confirmed balance actually moved -> the real "money arrived/left" notice
+            if old_confirmed is not None and abs(new_confirmed - old_confirmed) > 1e-8:
+                await notify(session, owner, address, old_confirmed, new_confirmed, "LTC")
+ 
+            if old_confirmed != new_confirmed or old_pending != current_pending:
+                balances[key] = {"confirmed": new_confirmed, "pending": current_pending}
                 changed = True
  
         for address, new_balance in zip(BSC_USDT_ADDRESSES, usdt_results):
@@ -236,6 +265,31 @@ async def poll_balances():
             print(f"[error] Failed to save balances: {e}")
  
  
+async def notify_ltc_pending(session, owner, address, amount, incoming):
+    direction = "INCOMING" if incoming else "OUTGOING"
+    color = discord.Color.gold()
+    short_addr = f"{address[:6]}...{address[-4:]}"
+    meta = COIN_META["LTC"]
+ 
+    prices = await get_usd_prices(session)
+    amount_usd = amount * prices.get("LTC", 0)
+ 
+    embed = discord.Embed(
+        title=f"⏳ LTC — {direction} (PENDING)",
+        description="Seen in the mempool, waiting on confirmations.",
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Network", value=meta["network"], inline=True)
+    embed.add_field(name="Address", value=f"`{short_addr}`", inline=True)
+    embed.add_field(name="Amount", value=f"{amount:.6f} LTC\n${amount_usd:,.2f}", inline=False)
+ 
+    try:
+        await owner.send(embed=embed)
+    except discord.Forbidden:
+        print("[warn] Could not DM owner — check shared server / DM privacy settings.")
+ 
+ 
 async def notify(session, owner, address, old_balance, new_balance, unit):
     diff = new_balance - old_balance
     direction = "RECEIVED" if diff > 0 else "SENT"
@@ -248,8 +302,9 @@ async def notify(session, owner, address, old_balance, new_balance, unit):
     diff_usd = abs(diff) * price
     new_balance_usd = new_balance * price
  
+    title_suffix = " (CONFIRMED)" if unit == "LTC" else ""
     embed = discord.Embed(
-        title=f"{meta['icon']} {unit} — {direction}",
+        title=f"{meta['icon']} {unit} — {direction}{title_suffix}",
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
@@ -293,15 +348,24 @@ async def balance_cmd(interaction: discord.Interaction):
     total_usd = 0.0
  
     for address in LTC_ADDRESSES:
-        bal = balances.get(f"ltc:{address}")
-        if bal is None:
+        entry = balances.get(f"ltc:{address}")
+        if entry is None:
             continue
-        usd = bal * prices.get("LTC", 0)
+        confirmed = entry.get("confirmed", 0) if isinstance(entry, dict) else entry
+        pending_map = entry.get("pending", {}) if isinstance(entry, dict) else {}
+        pending_total = sum(
+            tx["value"] if tx["incoming"] else -tx["value"] for tx in pending_map.values()
+        )
+        usd = confirmed * prices.get("LTC", 0)
         total_usd += usd
         meta = COIN_META["LTC"]
+        value_lines = f"{confirmed:.6f} LTC\n${usd:,.2f}"
+        if pending_map:
+            sign = "+" if pending_total >= 0 else ""
+            value_lines += f"\n⏳ Pending: {sign}{pending_total:.6f} LTC"
         embed.add_field(
             name=f"{meta['icon']} LTC — {meta['network']}",
-            value=f"{bal:.6f} LTC\n${usd:,.2f}",
+            value=value_lines,
             inline=False,
         )
  
@@ -396,11 +460,23 @@ async def balances_cmd(ctx):
         return
  
     lines = []
-    for key, bal in balances.items():
+    for key, entry in balances.items():
         chain, address = key.split(":", 1)
         unit = "LTC" if chain == "ltc" else "USDT"
         short_addr = f"{address[:6]}...{address[-4:]}"
-        lines.append(f"`{short_addr}` ({unit}): {bal:.6f}")
+        if isinstance(entry, dict):
+            confirmed = entry.get("confirmed", 0)
+            pending_map = entry.get("pending", {})
+            pending_total = sum(
+                tx["value"] if tx["incoming"] else -tx["value"] for tx in pending_map.values()
+            )
+            line = f"`{short_addr}` ({unit}): {confirmed:.6f}"
+            if pending_map:
+                sign = "+" if pending_total >= 0 else ""
+                line += f" (⏳ {sign}{pending_total:.6f} pending)"
+            lines.append(line)
+        else:
+            lines.append(f"`{short_addr}` ({unit}): {entry:.6f}")
  
     embed = discord.Embed(
         title="Tracked Balances",
