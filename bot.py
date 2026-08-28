@@ -1,9 +1,8 @@
-
 """
 Crypto Balance Tracker - Discord Bot
 -------------------------------------
 Watches Litecoin and BEP20 USDT addresses. DMs the owner whenever a balance
-changes, and offers /balance and /wallet slash commands.
+changes, and offers /balance, /wallet, and /imlimited slash commands.
  
 Config comes from environment variables:
     DISCORD_TOKEN        - the bot's token
@@ -436,6 +435,23 @@ async def wallet_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, view=view)
  
  
+@bot.tree.command(name="imlimited", description="Send a message in a clean embed")
+@discord.app_commands.describe(message="The message to display")
+@discord.app_commands.allowed_installs(guilds=True, users=True)
+@discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def imlimited_cmd(interaction: discord.Interaction, message: str):
+    embed = discord.Embed(
+        description=message,
+        color=discord.Color(0x000000),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(
+        name=interaction.user.display_name,
+        icon_url=interaction.user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+ 
+ 
 # ---------------------------------------------------------------------------
 # Prefix commands (fallbacks)
 # ---------------------------------------------------------------------------
@@ -496,3 +512,4 @@ async def checknow_cmd(ctx):
  
 if __name__ == "__main__":
     bot.run(DISCORD_TOKEN)
+ 
