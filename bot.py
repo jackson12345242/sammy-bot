@@ -2,137 +2,194 @@
 Crypto Balance Tracker - Discord Bot
 -------------------------------------
 Watches Litecoin and BEP20 USDT addresses. DMs the owner whenever a balance
-changes, and offers /balance, /wallet, and /imlimited slash commands.
- 
-Config comes from environment variables:
+changes, and offers /balance, /wallet, /imlimited, and /checknow slash
+commands.
+
+Config comes from environment variables (see .env.example):
     DISCORD_TOKEN        - the bot's token
     DISCORD_USER_ID       - your Discord user ID (numeric), who gets DMed
     LTC_ADDRESSES          - comma-separated list of Litecoin addresses
     BSC_USDT_ADDRESSES     - comma-separated list of BEP20 USDT addresses
     POLL_SECONDS            - how often to check, default 45
     PREFIX                  - command prefix, default "?"
- 
+
 Balances persist in balances.json (created automatically) so restarts don't
 cause false "change" notifications.
 """
- 
+
 import asyncio
 import json
 import os
+import signal
 import time
 from datetime import datetime, timezone
- 
+
 import aiohttp
 import discord
 from discord.ext import commands, tasks
- 
+
+# Load variables from a local .env file if present (safe no-op in prod
+# environments that already export real env vars).
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 BALANCES_PATH = "balances.json"
- 
+
 # BEP20 (Binance-Peg) USDT contract address on BNB Smart Chain
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
- 
+
 # Free public BSC RPC endpoints (no API key needed) - tried in order
 BSC_RPC_ENDPOINTS = [
     "https://bsc-dataseed.binance.org/",
     "https://bsc-dataseed1.defibit.io/",
     "https://bsc-dataseed1.ninicoin.io/",
 ]
- 
+
 COIN_META = {
     "LTC": {"icon": "🪙", "network": "Litecoin", "coingecko_id": "litecoin"},
     "USDT": {"icon": "💵", "network": "BNB Smart Chain (BEP20)", "coingecko_id": "tether"},
 }
- 
+
 PRICE_CACHE = {"data": {}, "ts": 0.0}
- 
- 
+
+# BlockCypher free tier (no token) caps out around 3 req/sec and 200 req/hour.
+# When we get a 429, we stop hitting BlockCypher entirely until this time
+# passes, instead of retrying immediately and digging the hole deeper.
+_BLOCKCYPHER_COOLDOWN_UNTIL = 0.0
+
+# Minimum gap enforced between any two outgoing BlockCypher requests, so a
+# burst across many addresses can't itself trip the per-second limit.
+_BLOCKCYPHER_MIN_INTERVAL = 0.4
+_blockcypher_lock = asyncio.Lock()
+_blockcypher_last_call = 0.0
+
+
 def get_setting(env_var, default=None, required=True):
     value = os.environ.get(env_var, default)
     if required and value is None:
         raise SystemExit(f"Missing required setting: set {env_var} env var")
     return value
- 
- 
+
+
 DISCORD_TOKEN = get_setting("DISCORD_TOKEN")
 DISCORD_USER_ID = int(get_setting("DISCORD_USER_ID"))
 LTC_ADDRESSES = [a.strip() for a in get_setting("LTC_ADDRESSES", default="", required=False).split(",") if a.strip()]
 BSC_USDT_ADDRESSES = [a.strip() for a in get_setting("BSC_USDT_ADDRESSES", default="", required=False).split(",") if a.strip()]
 POLL_SECONDS = int(get_setting("POLL_SECONDS", default=45, required=False))
 PREFIX = get_setting("PREFIX", default="?", required=False)
- 
- 
+
+if not LTC_ADDRESSES and not BSC_USDT_ADDRESSES:
+    raise SystemExit(
+        "No addresses configured — set LTC_ADDRESSES and/or BSC_USDT_ADDRESSES in your .env"
+    )
+
+
 def load_balances():
     if not os.path.exists(BALANCES_PATH):
         return {}
     with open(BALANCES_PATH, "r") as f:
         return json.load(f)
- 
- 
+
+
 def save_balances(data):
-    with open(BALANCES_PATH, "w") as f:
+    # Write to a temp file then swap it in, so a crash mid-write can't
+    # corrupt balances.json (and lose the "already notified" state).
+    tmp_path = BALANCES_PATH + ".tmp"
+    with open(tmp_path, "w") as f:
         json.dump(data, f, indent=2)
- 
- 
+    os.replace(tmp_path, BALANCES_PATH)
+
+
 balances = load_balances()
- 
+
 intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents)
- 
- 
+
+
 # ---------------------------------------------------------------------------
 # Balance / price fetch helpers
 # ---------------------------------------------------------------------------
- 
+
+async def _blockcypher_get(session: aiohttp.ClientSession, url: str, timeout: int):
+    """Shared BlockCypher GET wrapper: throttles calls to stay under the
+    per-second rate limit, and honors a cooldown window after a 429 so we
+    stop calling BlockCypher entirely until it lifts."""
+    global _blockcypher_last_call, _BLOCKCYPHER_COOLDOWN_UNTIL
+
+    if time.monotonic() < _BLOCKCYPHER_COOLDOWN_UNTIL:
+        return None, "cooldown"
+
+    async with _blockcypher_lock:
+        now = time.monotonic()
+        wait = _BLOCKCYPHER_MIN_INTERVAL - (now - _blockcypher_last_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _blockcypher_last_call = time.monotonic()
+
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status == 429:
+                retry_after = float(resp.headers.get("Retry-After", 60))
+                _BLOCKCYPHER_COOLDOWN_UNTIL = time.monotonic() + retry_after
+                print(f"[warn] BlockCypher rate-limited, backing off {retry_after:.0f}s")
+                return None, "rate_limited"
+            if resp.status != 200:
+                return None, f"http_{resp.status}"
+            return await resp.json(), None
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None, "network_error"
+
+
 async def get_ltc_balance_only(session: aiohttp.ClientSession, address: str):
     """Fast, lightweight balance-only check (no tx history) - used as a fallback."""
     url = f"https://api.blockcypher.com/v1/ltc/main/addrs/{address}/balance"
-    try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json()
-            return data.get("balance", 0) / 1e8
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    data, err = await _blockcypher_get(session, url, timeout=6)
+    if data is None:
         return None
- 
- 
+    return data.get("balance", 0) / 1e8
+
+
 async def get_ltc_info(session: aiohttp.ClientSession, address: str):
     """Returns dict with balance (LTC float) and unconfirmed_txrefs (pending txs).
     Falls back to a fast balance-only check if the full endpoint is slow/fails,
-    so a slow pending-tx lookup never blocks the regular balance update."""
+    so a slow pending-tx lookup never blocks the regular balance update.
+    Does NOT fall back if the failure was a rate limit - hitting the same
+    rate-limited API again only makes it worse."""
     url = f"https://api.blockcypher.com/v1/ltc/main/addrs/{address}"
-    try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                return {
-                    "balance": data.get("balance", 0) / 1e8,
-                    "unconfirmed_txrefs": data.get("unconfirmed_txrefs", []),
-                }
-            print(f"[warn] LTC info fetch failed for {address}: HTTP {resp.status}, falling back")
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        print(f"[warn] LTC info fetch timed out for {address}, falling back to balance-only")
- 
+    data, err = await _blockcypher_get(session, url, timeout=8)
+    if data is not None:
+        return {
+            "balance": data.get("balance", 0) / 1e8,
+            "unconfirmed_txrefs": data.get("unconfirmed_txrefs", []),
+        }
+
+    if err in ("cooldown", "rate_limited"):
+        return None
+
+    print(f"[warn] LTC info fetch failed for {address} ({err}), falling back to balance-only")
     fallback_balance = await get_ltc_balance_only(session, address)
     if fallback_balance is None:
         return None
     return {"balance": fallback_balance, "unconfirmed_txrefs": []}
- 
- 
+
+
 async def get_usdt_bep20_balance(session: aiohttp.ClientSession, address: str):
     """Returns balance in USDT (float), or None on failure. Races all free public
     BSC RPC endpoints concurrently and returns whichever responds first."""
     padded_address = address.lower().replace("0x", "").rjust(64, "0")
     call_data = "0x70a08231" + padded_address
- 
+
     payload = {
         "jsonrpc": "2.0",
         "method": "eth_call",
         "params": [{"to": USDT_BEP20_CONTRACT, "data": call_data}, "latest"],
         "id": 1,
     }
- 
+
     async def try_endpoint(rpc_url):
         async with session.post(rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=6)) as resp:
             if resp.status != 200:
@@ -142,7 +199,7 @@ async def get_usdt_bep20_balance(session: aiohttp.ClientSession, address: str):
             if not result or result == "0x":
                 return None
             return int(result, 16) / 1e18
- 
+
     tasks_list = [asyncio.create_task(try_endpoint(url)) for url in BSC_RPC_ENDPOINTS]
     try:
         for coro in asyncio.as_completed(tasks_list, timeout=8):
@@ -160,17 +217,17 @@ async def get_usdt_bep20_balance(session: aiohttp.ClientSession, address: str):
         for t in tasks_list:
             if not t.done():
                 t.cancel()
- 
+
     print(f"[warn] USDT balance fetch failed for {address}: all RPC endpoints failed")
     return None
- 
- 
+
+
 async def get_usd_prices(session: aiohttp.ClientSession):
     """Returns {'LTC': price, 'USDT': price}, cached for 60 seconds."""
     now = time.monotonic()
     if PRICE_CACHE["data"] and now - PRICE_CACHE["ts"] < 60:
         return PRICE_CACHE["data"]
- 
+
     url = "https://api.coingecko.com/api/v3/simple/price?ids=litecoin,tether&vs_currencies=usd"
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -185,33 +242,37 @@ async def get_usd_prices(session: aiohttp.ClientSession):
                 return prices
     except (aiohttp.ClientError, asyncio.TimeoutError):
         pass
- 
+
     return PRICE_CACHE["data"] or {"LTC": 0, "USDT": 1}
- 
- 
+
+
 # ---------------------------------------------------------------------------
 # Background polling loop
 # ---------------------------------------------------------------------------
- 
+
 @tasks.loop(seconds=POLL_SECONDS)
 async def poll_balances():
     owner = bot.get_user(DISCORD_USER_ID) or await bot.fetch_user(DISCORD_USER_ID)
- 
+
     changed = False
     async with aiohttp.ClientSession() as session:
-        ltc_results = await asyncio.gather(
-            *(get_ltc_info(session, address) for address in LTC_ADDRESSES)
-        )
+        # LTC addresses are fetched one at a time (not gathered concurrently)
+        # since _blockcypher_get already serializes/throttles them - this
+        # just keeps the call pattern predictable and easy to reason about.
+        ltc_results = []
+        for address in LTC_ADDRESSES:
+            ltc_results.append(await get_ltc_info(session, address))
+
         usdt_results = await asyncio.gather(
             *(get_usdt_bep20_balance(session, address) for address in BSC_USDT_ADDRESSES)
         )
- 
+
         for address, info in zip(LTC_ADDRESSES, ltc_results):
             if info is None:
                 continue
             new_confirmed = info["balance"]
             key = f"ltc:{address}"
- 
+
             # LTC entries are stored as {"confirmed": float, "pending": {txid: value}}.
             # Older balances.json files stored a plain float for LTC - upgrade in place.
             stored = balances.get(key)
@@ -221,7 +282,7 @@ async def poll_balances():
             else:
                 old_confirmed = stored
                 old_pending = {}
- 
+
             current_pending = {}
             for tx in info.get("unconfirmed_txrefs", []):
                 txid = tx.get("tx_hash")
@@ -232,20 +293,20 @@ async def poll_balances():
                     "value": tx.get("value", 0) / 1e8,
                     "incoming": is_incoming,
                 }
- 
+
             # New pending tx we haven't alerted on yet -> "seen in mempool" notice
             for txid, tx in current_pending.items():
                 if txid not in old_pending:
                     await notify_ltc_pending(session, owner, address, tx["value"], tx["incoming"])
- 
+
             # Confirmed balance actually moved -> the real "money arrived/left" notice
             if old_confirmed is not None and abs(new_confirmed - old_confirmed) > 1e-8:
                 await notify(session, owner, address, old_confirmed, new_confirmed, "LTC")
- 
+
             if old_confirmed != new_confirmed or old_pending != current_pending:
                 balances[key] = {"confirmed": new_confirmed, "pending": current_pending}
                 changed = True
- 
+
         for address, new_balance in zip(BSC_USDT_ADDRESSES, usdt_results):
             if new_balance is None:
                 continue
@@ -256,23 +317,23 @@ async def poll_balances():
             if old_balance != new_balance:
                 balances[key] = new_balance
                 changed = True
- 
+
     if changed:
         try:
             save_balances(balances)
         except Exception as e:
             print(f"[error] Failed to save balances: {e}")
- 
- 
+
+
 async def notify_ltc_pending(session, owner, address, amount, incoming):
     direction = "INCOMING" if incoming else "OUTGOING"
     color = discord.Color.gold()
     short_addr = f"{address[:6]}...{address[-4:]}"
     meta = COIN_META["LTC"]
- 
+
     prices = await get_usd_prices(session)
     amount_usd = amount * prices.get("LTC", 0)
- 
+
     embed = discord.Embed(
         title=f"⏳ LTC — {direction} (PENDING)",
         description="Seen in the mempool, waiting on confirmations.",
@@ -282,25 +343,25 @@ async def notify_ltc_pending(session, owner, address, amount, incoming):
     embed.add_field(name="Network", value=meta["network"], inline=True)
     embed.add_field(name="Address", value=f"`{short_addr}`", inline=True)
     embed.add_field(name="Amount", value=f"{amount:.6f} LTC\n${amount_usd:,.2f}", inline=False)
- 
+
     try:
         await owner.send(embed=embed)
     except discord.Forbidden:
         print("[warn] Could not DM owner — check shared server / DM privacy settings.")
- 
- 
+
+
 async def notify(session, owner, address, old_balance, new_balance, unit):
     diff = new_balance - old_balance
     direction = "RECEIVED" if diff > 0 else "SENT"
     color = discord.Color.green() if diff > 0 else discord.Color.red()
     short_addr = f"{address[:6]}...{address[-4:]}"
     meta = COIN_META[unit]
- 
+
     prices = await get_usd_prices(session)
     price = prices.get(unit, 0)
     diff_usd = abs(diff) * price
     new_balance_usd = new_balance * price
- 
+
     title_suffix = " (CONFIRMED)" if unit == "LTC" else ""
     embed = discord.Embed(
         title=f"{meta['icon']} {unit} — {direction}{title_suffix}",
@@ -311,41 +372,41 @@ async def notify(session, owner, address, old_balance, new_balance, unit):
     embed.add_field(name="Address", value=f"`{short_addr}`", inline=True)
     embed.add_field(name="Amount", value=f"{abs(diff):.6f} {unit}\n${diff_usd:,.2f}", inline=False)
     embed.add_field(name="Balance Now", value=f"{new_balance:.6f} {unit}\n${new_balance_usd:,.2f}", inline=False)
- 
+
     try:
         await owner.send(embed=embed)
     except discord.Forbidden:
         print("[warn] Could not DM owner — check shared server / DM privacy settings.")
- 
- 
+
+
 @poll_balances.before_loop
 async def before_poll():
     await bot.wait_until_ready()
- 
- 
+
+
 @poll_balances.error
 async def poll_balances_error(error):
     print(f"[error] poll_balances loop crashed: {error}")
     if not poll_balances.is_running():
         poll_balances.restart()
- 
- 
+
+
 # ---------------------------------------------------------------------------
 # Slash commands
 # ---------------------------------------------------------------------------
- 
+
 @bot.tree.command(name="balance", description="Show current wallet balances")
 @discord.app_commands.allowed_installs(guilds=True, users=True)
 @discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def balance_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
- 
+
     async with aiohttp.ClientSession() as session:
         prices = await get_usd_prices(session)
- 
+
     embed = discord.Embed(title="💰 Balances", color=discord.Color(0x000000))
     total_usd = 0.0
- 
+
     for address in LTC_ADDRESSES:
         entry = balances.get(f"ltc:{address}")
         if entry is None:
@@ -367,7 +428,7 @@ async def balance_cmd(interaction: discord.Interaction):
             value=value_lines,
             inline=False,
         )
- 
+
     for address in BSC_USDT_ADDRESSES:
         bal = balances.get(f"usdt_bep20:{address}")
         if bal is None:
@@ -380,15 +441,15 @@ async def balance_cmd(interaction: discord.Interaction):
             value=f"{bal:.6f} USDT\n${usd:,.2f}",
             inline=False,
         )
- 
+
     if not embed.fields:
         embed.description = "No balances tracked yet — waiting on the first poll."
     else:
         embed.add_field(name="Estimated total", value=f"**${total_usd:,.2f}**", inline=False)
- 
+
     await interaction.followup.send(embed=embed)
- 
- 
+
+
 class WalletView(discord.ui.View):
     def __init__(self, ltc_address: str, usdt_address: str):
         super().__init__(timeout=None)
@@ -398,27 +459,27 @@ class WalletView(discord.ui.View):
             self.ltc_button.disabled = True
         if not usdt_address:
             self.usdt_button.disabled = True
- 
+
     @discord.ui.button(label="LTC", style=discord.ButtonStyle.secondary, emoji="🪙")
     async def ltc_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message(self.ltc_address, ephemeral=True)
- 
+
     @discord.ui.button(label="USDT (BEP20)", style=discord.ButtonStyle.secondary, emoji="💵")
     async def usdt_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message(self.usdt_address, ephemeral=True)
- 
- 
+
+
 @bot.tree.command(name="wallet", description="Show wallet addresses to send crypto")
 @discord.app_commands.allowed_installs(guilds=True, users=True)
 @discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def wallet_cmd(interaction: discord.Interaction):
     ltc_address = LTC_ADDRESSES[0] if LTC_ADDRESSES else None
     usdt_address = BSC_USDT_ADDRESSES[0] if BSC_USDT_ADDRESSES else None
- 
+
     if not ltc_address and not usdt_address:
         await interaction.response.send_message("No wallet addresses are configured yet.", ephemeral=True)
         return
- 
+
     embed = discord.Embed(
         title="💰 Wallet",
         description="Tap a coin below to reveal the address to send to.",
@@ -430,11 +491,11 @@ async def wallet_cmd(interaction: discord.Interaction):
     if usdt_address:
         meta = COIN_META["USDT"]
         embed.add_field(name=f"{meta['icon']} USDT — {meta['network']}", value="Tap **USDT (BEP20)** below", inline=False)
- 
+
     view = WalletView(ltc_address, usdt_address)
     await interaction.response.send_message(embed=embed, view=view)
- 
- 
+
+
 @bot.tree.command(name="imlimited", description="Send a message in a clean embed")
 @discord.app_commands.describe(message="The message to display")
 @discord.app_commands.allowed_installs(guilds=True, users=True)
@@ -450,12 +511,21 @@ async def imlimited_cmd(interaction: discord.Interaction, message: str):
         icon_url=interaction.user.display_avatar.url,
     )
     await interaction.response.send_message(embed=embed)
- 
- 
+
+
+@bot.tree.command(name="checknow", description="Force an immediate balance check")
+@discord.app_commands.allowed_installs(guilds=True, users=True)
+@discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def checknow_slash(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await poll_balances()
+    await interaction.followup.send("Done.")
+
+
 # ---------------------------------------------------------------------------
 # Prefix commands (fallbacks)
 # ---------------------------------------------------------------------------
- 
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (id: {bot.user.id})")
@@ -466,15 +536,15 @@ async def on_ready():
         print(f"Synced {len(synced)} slash command(s)")
     except Exception as e:
         print(f"[warn] Slash command sync failed: {e}")
- 
- 
+
+
 @bot.command(name="balances")
 async def balances_cmd(ctx):
     """?balances - show current known balances"""
     if not balances:
         await ctx.send("No balances tracked yet — waiting on the first poll.")
         return
- 
+
     lines = []
     for key, entry in balances.items():
         chain, address = key.split(":", 1)
@@ -493,23 +563,39 @@ async def balances_cmd(ctx):
             lines.append(line)
         else:
             lines.append(f"`{short_addr}` ({unit}): {entry:.6f}")
- 
+
     embed = discord.Embed(
         title="Tracked Balances",
         description="\n".join(lines),
         color=discord.Color.blurple(),
     )
     await ctx.send(embed=embed)
- 
- 
+
+
 @bot.command(name="checknow")
 async def checknow_cmd(ctx):
     """?checknow - force an immediate balance check"""
     await ctx.send("Checking now...")
     await poll_balances()
     await ctx.send("Done.")
- 
- 
+
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown - make sure balances.json is up to date if the process
+# gets killed (e.g. by a process manager / container orchestrator), so a
+# restart doesn't fire false "balance changed" notifications.
+# ---------------------------------------------------------------------------
+
+def _handle_shutdown_signal(signum, frame):
+    print(f"[info] Received signal {signum}, saving balances and shutting down...")
+    try:
+        save_balances(balances)
+    except Exception as e:
+        print(f"[error] Failed to save balances on shutdown: {e}")
+    raise SystemExit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
     bot.run(DISCORD_TOKEN)
- 
